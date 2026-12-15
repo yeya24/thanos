@@ -523,6 +523,10 @@ type postingValueOffsets struct {
 type postingOffset struct {
 	// Label value, or for a sampled entry other than a label name's first and last, the
 	// shortest prefix of it that sorts after the previous value in the postings offset table.
+	//
+	// value aliases the index-header bytes (the mmap for file-backed readers), see
+	// BinaryReader.init. It is only compared inside BinaryReader and must never be
+	// returned to callers or used after Close.
 	value string
 	// offset of this entry in posting offset table in index-header file.
 	tableOff int
@@ -729,6 +733,9 @@ func (r *BinaryReader) init() (err error) {
 
 		// For the postings offset table we keep every label name but only every nth
 		// label value (plus the first and last one), to save memory.
+		// Sampled label values alias the index-header bytes instead of being copied,
+		// as they are only used for comparisons while the reader is open. Label names
+		// are copied because they are returned to callers (e.g. LabelNames).
 		if err := index.ReadPostingsOffsetTable(r.b, r.toc.PostingsOffsetTable, func(name, value []byte, postingsOffset uint64, labelOffset int) error {
 			if _, ok := r.postings[string(name)]; !ok {
 				// Not seen before label name.
@@ -737,7 +744,7 @@ func (r *BinaryReader) init() (err error) {
 					// Always include last value for each label name, unless it was just added in previous iteration based
 					// on valueCount.
 					if (valueCount-1)%r.postingOffsetsInMemSampling != 0 {
-						r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: string(lastValue), tableOff: lastTableOff})
+						r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: yoloString(lastValue), tableOff: lastTableOff})
 					} else {
 						// The last value was sampled as a separator. Keep it in full, as lookups and LabelValues use it as the upper bound.
 						lastValueFull(r.postings[string(lastName)], lastValue)
@@ -763,7 +770,7 @@ func (r *BinaryReader) init() (err error) {
 					key = shortestSeparator(prevValue, value)
 				} else {
 					// The first value of each label name has no previous entry to separate from, so it is kept in full.
-					key = string(value)
+					key = yoloString(value)
 				}
 				r.postings[string(name)].offsets = append(r.postings[string(name)].offsets, postingOffset{value: key, tableOff: labelOffset})
 			}
@@ -775,7 +782,7 @@ func (r *BinaryReader) init() (err error) {
 		if lastName != nil {
 			if (valueCount-1)%r.postingOffsetsInMemSampling != 0 {
 				// Always include last value for each label name if not included already based on valueCount.
-				r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: string(lastValue), tableOff: lastTableOff})
+				r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: yoloString(lastValue), tableOff: lastTableOff})
 			} else {
 				lastValueFull(r.postings[string(lastName)], lastValue)
 			}
@@ -811,22 +818,23 @@ func (r *BinaryReader) init() (err error) {
 // shortestSeparator returns the shortest prefix of cur that sorts after prev, so prev < sep <= cur.
 // Equality with cur is safe here: the key marks where a lookup starts scanning the table, not where
 // a range ends. Table values are sorted and unique, so prev < cur; otherwise cur is returned whole.
+// The returned string aliases cur.
 func shortestSeparator(prev, cur []byte) string {
 	n := 0
 	for n < len(prev) && n < len(cur) && prev[n] == cur[n] {
 		n++
 	}
 	if n >= len(cur) {
-		return string(cur)
+		return yoloString(cur)
 	}
-	return string(cur[:n+1])
+	return yoloString(cur[:n+1])
 }
 
-// lastValueFull replaces the last sampled entry's separator with the full value.
+// lastValueFull replaces the last sampled entry's separator with the full value, aliasing value.
 func lastValueFull(e *postingValueOffsets, value []byte) {
 	last := &e.offsets[len(e.offsets)-1]
 	if len(last.value) != len(value) {
-		last.value = string(value)
+		last.value = yoloString(value)
 	}
 }
 
