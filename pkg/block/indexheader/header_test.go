@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/go-kit/log"
 	"github.com/oklog/ulid/v2"
@@ -626,5 +627,160 @@ func TestReaderPostingsOffsets(t *testing.T) {
 			}
 		}
 		require.Equal(t, rngs2, rngs, "Got mismatched results from batched and non-batched API.\nInput cluster labels: %v.\nValues queried: %v", clusterLbls, vals)
+	}
+}
+
+// TestBinaryReader_SampledPostingOffsetValues checks that the sampled posting
+// offset values kept by BinaryReader.init alias the index-header bytes, that the
+// label names do not, and that the lookups comparing against the sampled values
+// return correct results at their boundaries: first value, last value, values
+// between samples and values outside the range of a label.
+func TestBinaryReader_SampledPostingOffsetValues(t *testing.T) {
+	const postingOffsetsInMemSampling = 3
+
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	bkt, err := filesystem.NewBucket(filepath.Join(tmpDir, "bkt"))
+	testutil.Ok(t, err)
+	defer func() { testutil.Ok(t, bkt.Close()) }()
+
+	// The last value of "onsample" falls on a sampling boundary ((10-1)%3 == 0)
+	// and the last value of "offsample" does not ((11-1)%3 != 0), so both ways
+	// init appends the last value are covered.
+	valueCounts := map[string]int{"onsample": 10, "offsample": 11}
+	expValues := map[string][]string{}
+	var series []labels.Labels
+	for name, n := range valueCounts {
+		for i := range n {
+			v := fmt.Sprintf("v%03d", i*2) // Even numbers only, so odd ones are missing between samples.
+			expValues[name] = append(expValues[name], v)
+			series = append(series, labels.FromStrings(name, v))
+		}
+	}
+
+	id, err := e2eutil.CreateBlock(ctx, tmpDir, series, 100, 0, 1000, labels.FromStrings("ext1", "1"), 124, metadata.NoneFunc, nil)
+	testutil.Ok(t, err)
+	testutil.Ok(t, block.Upload(ctx, log.NewNopLogger(), bkt, filepath.Join(tmpDir, id.String()), metadata.NoneFunc))
+
+	indexFile, err := fileutil.OpenMmapFile(filepath.Join(tmpDir, id.String(), block.IndexFilename))
+	testutil.Ok(t, err)
+	defer func() { _ = indexFile.Close() }()
+	indexReader, err := index.NewReader(realByteSlice(indexFile.Bytes()), index.DecodePostingsRaw)
+	testutil.Ok(t, err)
+	defer func() { _ = indexReader.Close() }()
+	expRanges, err := indexReader.PostingsRanges()
+	testutil.Ok(t, err)
+
+	fn := filepath.Join(tmpDir, id.String(), block.IndexHeaderFilename)
+	_, err = WriteBinary(ctx, bkt, id, fn, dummyHistogram)
+	testutil.Ok(t, err)
+
+	br, err := newFileBinaryReader(fn, postingOffsetsInMemSampling, NewBinaryReaderMetrics(nil))
+	testutil.Ok(t, err)
+	defer func() { testutil.Ok(t, br.Close()) }()
+	testutil.Equals(t, index.FormatV2, br.indexVersion)
+
+	headerBytes := br.b.Range(0, br.b.Len())
+	inIndexHeader := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		start := uintptr(unsafe.Pointer(unsafe.SliceData(headerBytes)))
+		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		return p >= start && p < start+uintptr(len(headerBytes))
+	}
+
+	for name := range valueCounts {
+		e := br.postings[name]
+		testutil.Assert(t, e != nil, "no postings for %q", name)
+		testutil.Equals(t, expValues[name][0], e.offsets[0].value)
+		testutil.Equals(t, expValues[name][len(expValues[name])-1], e.offsets[len(e.offsets)-1].value)
+		for _, o := range e.offsets {
+			testutil.Assert(t, inIndexHeader(o.value), "sampled value %q of %q is not aliasing the index-header", o.value, name)
+		}
+	}
+	// Map keys are returned by LabelNames and must stay copies.
+	for name := range br.postings {
+		testutil.Assert(t, !inIndexHeader(name), "label name %q aliases the index-header", name)
+	}
+	names, err := br.LabelNames()
+	testutil.Ok(t, err)
+	for _, name := range names {
+		testutil.Assert(t, !inIndexHeader(name), "LabelNames returned %q aliasing the index-header", name)
+	}
+
+	for name, vals := range expValues {
+		t.Run(name, func(t *testing.T) {
+			got, err := br.LabelValues(name)
+			testutil.Ok(t, err)
+			testutil.Equals(t, vals, got)
+
+			first, last := vals[0], vals[len(vals)-1]
+			for _, v := range []string{first, vals[1], vals[postingOffsetsInMemSampling], last} {
+				rng, err := br.PostingsOffset(name, v)
+				testutil.Ok(t, err)
+				exp := expRanges[labels.Label{Name: name, Value: v}]
+				testutil.Equals(t, exp.Start, rng.Start)
+				// The end of the last value of a label is guessed and may overfetch.
+				testutil.Assert(t, exp.End <= rng.End, "%s=%s: got end %d before actual end %d", name, v, rng.End, exp.End)
+			}
+
+			below, between, above := "a", "v001", "v999"
+			for _, v := range []string{below, between, above} {
+				_, err := br.PostingsOffset(name, v)
+				testutil.Equals(t, NotFoundRangeErr, err)
+			}
+
+			rngs, err := br.PostingsOffsets(name, below, first, between, last, above)
+			testutil.Ok(t, err)
+			testutil.Equals(t, 5, len(rngs))
+			testutil.Equals(t, NotFoundRange, rngs[0])
+			testutil.Equals(t, expRanges[labels.Label{Name: name, Value: first}], rngs[1])
+			testutil.Equals(t, NotFoundRange, rngs[2])
+			testutil.Equals(t, expRanges[labels.Label{Name: name, Value: last}].Start, rngs[3].Start)
+			testutil.Equals(t, NotFoundRange, rngs[4])
+
+			rngs, err = br.PostingsOffsets(name, below, above)
+			testutil.Ok(t, err)
+			testutil.Equals(t, []index.Range{NotFoundRange, NotFoundRange}, rngs)
+		})
+	}
+}
+
+// BenchmarkBinaryReader_HighCardinality measures opening an index-header whose
+// postings offset table is dominated by a single high cardinality label, which is
+// where the sampled posting offset values kept by BinaryReader.init add up.
+func BenchmarkBinaryReader_HighCardinality(b *testing.B) {
+	const numValues = 100_000
+
+	ctx := context.Background()
+	tmpDir := b.TempDir()
+
+	bkt, err := filesystem.NewBucket(filepath.Join(tmpDir, "bkt"))
+	testutil.Ok(b, err)
+	defer func() { testutil.Ok(b, bkt.Close()) }()
+
+	series := make([]labels.Labels, 0, numValues)
+	for i := range numValues {
+		series = append(series, labels.FromStrings("__name__", "metric", "id", fmt.Sprintf("value-%08d", i)))
+	}
+	id, err := e2eutil.CreateBlock(ctx, tmpDir, series, 1, 0, 1000, labels.FromStrings("ext1", "1"), 124, metadata.NoneFunc, nil)
+	testutil.Ok(b, err)
+	testutil.Ok(b, block.Upload(ctx, log.NewNopLogger(), bkt, filepath.Join(tmpDir, id.String()), metadata.NoneFunc))
+
+	fn := filepath.Join(tmpDir, id.String(), block.IndexHeaderFilename)
+	_, err = WriteBinary(ctx, bkt, id, fn, dummyHistogram)
+	testutil.Ok(b, err)
+
+	for _, sampling := range []int{1, 32} {
+		b.Run(fmt.Sprintf("sampling=%d", sampling), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				br, err := newFileBinaryReader(fn, sampling, NewBinaryReaderMetrics(nil))
+				testutil.Ok(b, err)
+				testutil.Ok(b, br.Close())
+			}
+		})
 	}
 }

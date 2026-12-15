@@ -522,6 +522,10 @@ type postingValueOffsets struct {
 
 type postingOffset struct {
 	// label value.
+	//
+	// value aliases the index-header bytes (the mmap for file-backed readers), see
+	// BinaryReader.init. It is only compared inside BinaryReader and must never be
+	// returned to callers or used after Close.
 	value string
 	// offset of this entry in posting offset table in index-header file.
 	tableOff int
@@ -728,6 +732,9 @@ func (r *BinaryReader) init() (err error) {
 
 		// For the postings offset table we keep every label name but only every nth
 		// label value (plus the first and last one), to save memory.
+		// Sampled label values alias the index-header bytes instead of being copied,
+		// as they are only used for comparisons while the reader is open. Label names
+		// are copied because they are returned to callers (e.g. LabelNames).
 		if err := index.ReadPostingsOffsetTable(r.b, r.toc.PostingsOffsetTable, func(name, value []byte, postingsOffset uint64, labelOffset int) error {
 			if _, ok := r.postings[string(name)]; !ok {
 				// Not seen before label name.
@@ -736,7 +743,7 @@ func (r *BinaryReader) init() (err error) {
 					// Always include last value for each label name, unless it was just added in previous iteration based
 					// on valueCount.
 					if (valueCount-1)%r.postingOffsetsInMemSampling != 0 {
-						r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: string(lastValue), tableOff: lastTableOff})
+						r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: yoloString(lastValue), tableOff: lastTableOff})
 					}
 					r.postings[string(lastName)].lastValOffset = int64(postingsOffset - crc32.Size)
 					lastName = nil
@@ -751,7 +758,7 @@ func (r *BinaryReader) init() (err error) {
 			valueCount++
 
 			if (valueCount-1)%r.postingOffsetsInMemSampling == 0 {
-				r.postings[string(name)].offsets = append(r.postings[string(name)].offsets, postingOffset{value: string(value), tableOff: labelOffset})
+				r.postings[string(name)].offsets = append(r.postings[string(name)].offsets, postingOffset{value: yoloString(value), tableOff: labelOffset})
 			}
 
 			return nil
@@ -761,7 +768,7 @@ func (r *BinaryReader) init() (err error) {
 		if lastName != nil {
 			if (valueCount-1)%r.postingOffsetsInMemSampling != 0 {
 				// Always include last value for each label name if not included already based on valueCount.
-				r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: string(lastValue), tableOff: lastTableOff})
+				r.postings[string(lastName)].offsets = append(r.postings[string(lastName)].offsets, postingOffset{value: yoloString(lastValue), tableOff: lastTableOff})
 			}
 			// In any case lastValOffset is unknown as don't have next posting anymore. Guess from TOC table.
 			// In worst case we will overfetch a few bytes.
